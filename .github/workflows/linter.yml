@@ -9,14 +9,26 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: 1.5.7
+  TERRAFORM_SHA256: c0ed7bc32ee52ae255af9982c8c88a7a4c610485cf1d55feeb037eab75fa082c
+  TFLINT_VERSION: v0.50.3
+  TFLINT_SHA256: 70d66470f161ed48e6da0c58dc61787eced1ebd02397618424b8a55ff67f465f
+  TFLINT_RULESET_AWS_VERSION: 0.28.0
+  TFLINT_RULESET_AWS_SHA256: f099944a68e464665dfd4067b663ff6c68229b703d5dff9faea789d3974b078a
+  ARTIFACTORY_HOST: na-west.repository.roche.com
+
 jobs:
   terraform-validate:
     name: code format
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@master
-      # https://github.com/hashicorp/setup-terraform
-      - uses: hashicorp/setup-terraform@v3.1.1
+        with:
+          persist-credentials: false
 
       - name: Cache terraform folder
         uses: actions/cache@v3
@@ -24,11 +36,42 @@ jobs:
           path: ./.terraform
           key: terraform
 
+      - name: Configure Artifactory credentials
+        env:
+          ARTIFACTORY_USER: ${{ secrets.ARTIFACTORY_USER }}
+          ARTIFACTORY_PASSWORD: ${{ secrets.ARTIFACTORY_PASSWORD }}
+        run: |
+          : "${ARTIFACTORY_USER:?ARTIFACTORY_USER secret is not configured}"
+          : "${ARTIFACTORY_PASSWORD:?ARTIFACTORY_PASSWORD secret is not configured}"
+          umask 077
+          echo "machine $ARTIFACTORY_HOST login $ARTIFACTORY_USER password $ARTIFACTORY_PASSWORD" > "$HOME/.netrc"
+          cat > "$HOME/.terraformrc" <<EOF
+          host "registry.terraform.io" {
+            services = {
+              "modules.v1"   = "https://$ARTIFACTORY_HOST/artifactory/api/terraform/common-proxy-terraform-all-r/v1/modules/"
+              "providers.v1" = "https://$ARTIFACTORY_HOST/artifactory/api/terraform/common-proxy-terraform-all-r/v1/providers/"
+            }
+          }
+          EOF
+
+      - name: Install Terraform
+        run: |
+          curl -fsSL --proto '=https' --netrc -o "$RUNNER_TEMP/terraform.zip" "https://$ARTIFACTORY_HOST/artifactory/common-hashicorp-generic-all-r/terraform/$TERRAFORM_VERSION/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+          echo "$TERRAFORM_SHA256  $RUNNER_TEMP/terraform.zip" | sha256sum -c -
+          unzip -q -o "$RUNNER_TEMP/terraform.zip" -d "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Remove Artifactory credentials
+        if: always()
+        run: rm -f "$HOME/.netrc"
+
       - name: terraform fmt
         run: terraform fmt -check -recursive -diff
         continue-on-error: true
 
       - name: terraform init
+        env:
+          TF_TOKEN_registry_terraform_io: ${{ secrets.ARTIFACTORY_PASSWORD }}
         run: terraform init
 
       - name: terraform validate
@@ -39,13 +82,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v3.6.0
+        with:
+          persist-credentials: false
       - uses: actions/cache@v3
         name: Cache tflint plugin dir
         with:
           path: ~/.tflint.d/plugins
           key: ${{ matrix.os }}-tflint-${{ hashFiles('.tflint.hcl') }}
-      - uses: terraform-linters/setup-tflint@v3.1.1
-        name: setup tflint
+      - name: Configure Artifactory credentials
+        env:
+          ARTIFACTORY_USER: ${{ secrets.ARTIFACTORY_USER }}
+          ARTIFACTORY_PASSWORD: ${{ secrets.ARTIFACTORY_PASSWORD }}
+        run: |
+          : "${ARTIFACTORY_USER:?ARTIFACTORY_USER secret is not configured}"
+          : "${ARTIFACTORY_PASSWORD:?ARTIFACTORY_PASSWORD secret is not configured}"
+          umask 077
+          echo "machine $ARTIFACTORY_HOST login $ARTIFACTORY_USER password $ARTIFACTORY_PASSWORD" > "$HOME/.netrc"
+      - name: setup tflint
+        run: |
+          curl -fsSL --proto '=https' --netrc -o "$RUNNER_TEMP/tflint.zip" "https://$ARTIFACTORY_HOST/artifactory/common-github-generic-all-r/terraform-linters/tflint/releases/download/$TFLINT_VERSION/tflint_linux_amd64.zip"
+          echo "$TFLINT_SHA256  $RUNNER_TEMP/tflint.zip" | sha256sum -c -
+          unzip -q -o "$RUNNER_TEMP/tflint.zip" -d "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install tflint aws ruleset
+        run: |
+          plugin_dir="$HOME/.tflint.d/plugins/github.com/terraform-linters/tflint-ruleset-aws/$TFLINT_RULESET_AWS_VERSION"
+          curl -fsSL --proto '=https' --netrc -o "$RUNNER_TEMP/tflint-ruleset-aws.zip" "https://$ARTIFACTORY_HOST/artifactory/common-github-generic-all-r/terraform-linters/tflint-ruleset-aws/releases/download/v$TFLINT_RULESET_AWS_VERSION/tflint-ruleset-aws_linux_amd64.zip"
+          echo "$TFLINT_RULESET_AWS_SHA256  $RUNNER_TEMP/tflint-ruleset-aws.zip" | sha256sum -c -
+          mkdir -p "$plugin_dir"
+          unzip -q -o "$RUNNER_TEMP/tflint-ruleset-aws.zip" -d "$plugin_dir"
+      - name: Remove Artifactory credentials
+        if: always()
+        run: rm -f "$HOME/.netrc"
       - name: init tflint
         run: tflint --init --config .tflint.hcl
       - name: run tflint
